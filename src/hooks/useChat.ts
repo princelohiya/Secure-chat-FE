@@ -1,107 +1,298 @@
-// hooks/useChat.ts
 import { useEffect, useState, useRef, useCallback } from "react";
-import AES from "crypto-js/aes";
-import enc from "crypto-js/enc-utf8";
+import type {
+  ChatMessage,
+  ConnectionStatus,
+  ServerMessage,
+} from "../types/chat";
+import { decryptMessage, encryptMessage } from "../utils/crypto";
+import {
+  DEFAULT_ROOM_ID,
+  RECONNECT_BASE_DELAY_MS,
+  RECONNECT_MAX_ATTEMPTS,
+  TYPING_DEBOUNCE_MS,
+  WS_BASE_URL,
+} from "../constants/config";
 
-type Message = { label: string; message: string };
+const createMessageId = (): string => {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+};
 
-export const useChat = (secretKey: string, roomId: string | null) => {
+interface UseChatOptions {
+  onIncomingMessage?: (message: ChatMessage) => void;
+}
+
+export const useChat = (
+  roomId: string | null,
+  options: UseChatOptions = {},
+) => {
+  const { onIncomingMessage } = options;
   const [socket, setSocket] = useState<WebSocket | null>(null);
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [userLabel, setUserLabel] = useState<string | null>(null);
   const [rejection, setRejection] = useState<string | null>(null);
   const [otherIsTyping, setOtherIsTyping] = useState(false);
+  const [onlineCount, setOnlineCount] = useState(0);
+  const [connectionStatus, setConnectionStatus] =
+    useState<ConnectionStatus>("idle");
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [hasConnected, setHasConnected] = useState(false);
+  const [connectTrigger, setConnectTrigger] = useState(0);
 
-  const secretKeyRef = useRef(secretKey);
+  const roomIdRef = useRef(roomId);
+  const lastRoomIdRef = useRef<string | null>(null);
+  const userLabelRef = useRef<string | null>(null);
+  const onIncomingMessageRef = useRef(onIncomingMessage);
+  const isTypingRef = useRef(false);
+  const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptsRef = useRef(0);
+  const rejectedByServerRef = useRef(false);
 
   useEffect(() => {
-    secretKeyRef.current = secretKey;
-  }, [secretKey]);
+    roomIdRef.current = roomId;
+  }, [roomId]);
 
   useEffect(() => {
-    // 1. Don't connect if no Room ID is set
-    if (!roomId) return;
+    onIncomingMessageRef.current = onIncomingMessage;
+  }, [onIncomingMessage]);
 
-    // 2. Attach Room ID to URL
-    const wsUrl = `ws://localhost:8080?room=${roomId}`;
-    // const wsUrl = `https://chat-room-be-4.onrender.com?room=${roomId}`;
-
-    const ws = new WebSocket(wsUrl);
-
-    ws.onopen = () => {
-      setSocket(ws);
-      console.log(`Connected to room: ${roomId}`);
+  useEffect(() => {
+    const clearTimers = () => {
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      isTypingRef.current = false;
     };
 
-    ws.onmessage = (event) => {
-      let parsed;
-      try {
-        parsed = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-
-      if (
-        parsed.type === "server" &&
-        parsed.message === "Session ended by user."
-      ) {
-        setRejection("Session ended.");
-        ws.close();
-        return;
-      }
-      if (parsed.type === "assign") {
-        setUserLabel(parsed.label);
-        return;
-      }
-      if (parsed.type === "chat") {
-        let decryptedMessage = parsed.message;
-        try {
-          const bytes = AES.decrypt(parsed.message, secretKeyRef.current);
-          const originalText = bytes.toString(enc);
-          if (originalText) decryptedMessage = originalText;
-        } catch {
-          decryptedMessage = "🔒 Encrypted Message (Wrong Key)";
-        }
-        setMessages((prev) => [
-          ...prev,
-          { label: parsed.label, message: decryptedMessage },
-        ]);
-        return;
-      }
-      if (parsed.type === "typing") setOtherIsTyping(parsed.status);
-      if (parsed.type === "server" && parsed.message === "Room is full.") {
-        setRejection("Room is full.");
-        ws.close();
-      }
-    };
-
-    ws.onclose = () => {
+    if (!roomId) {
+      lastRoomIdRef.current = null;
+      userLabelRef.current = null;
+      clearTimers();
+      reconnectAttemptsRef.current = 0;
+      rejectedByServerRef.current = false;
       setSocket(null);
+      setMessages([]);
+      setUserLabel(null);
+      setRejection(null);
+      setOtherIsTyping(false);
+      setOnlineCount(0);
+      setConnectionStatus("idle");
+      setReconnectAttempt(0);
+      setHasConnected(false);
+      return;
+    }
+
+    const isNewRoom = lastRoomIdRef.current !== roomId;
+    lastRoomIdRef.current = roomId;
+
+    if (isNewRoom) {
+      userLabelRef.current = null;
+      setMessages([]);
+      setUserLabel(null);
+      setRejection(null);
+      setOtherIsTyping(false);
+      setOnlineCount(0);
+      setHasConnected(false);
+      setReconnectAttempt(0);
+      reconnectAttemptsRef.current = 0;
+    }
+
+    let isCancelled = false;
+    let activeWs: WebSocket | null = null;
+    rejectedByServerRef.current = false;
+    setConnectionStatus("connecting");
+
+    const clearTypingTimer = () => {
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      isTypingRef.current = false;
     };
 
-    return () => ws.close();
-  }, [roomId]); // Re-connect only if Room ID changes
+    const connect = () => {
+      if (isCancelled) return;
+
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+
+      const url = `${WS_BASE_URL}?room=${encodeURIComponent(roomId)}`;
+      const ws = new WebSocket(url);
+      activeWs = ws;
+
+      ws.onopen = () => {
+        if (isCancelled) {
+          ws.close();
+          return;
+        }
+        reconnectAttemptsRef.current = 0;
+        setReconnectAttempt(0);
+        setSocket(ws);
+        setHasConnected(true);
+        setConnectionStatus("connected");
+        ws.send("You are connected ;)");
+      };
+
+      ws.onmessage = (event) => {
+        if (isCancelled) return;
+
+        let parsed: ServerMessage;
+        try {
+          parsed = JSON.parse(event.data) as ServerMessage;
+        } catch {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: createMessageId(),
+              label: "?",
+              message: event.data,
+              timestamp: Date.now(),
+            },
+          ]);
+          return;
+        }
+
+        switch (parsed.type) {
+          case "user_count":
+            setOnlineCount(parsed.count);
+            break;
+          case "assign":
+            userLabelRef.current = parsed.label;
+            setUserLabel(parsed.label);
+            break;
+          case "typing":
+            setOtherIsTyping(parsed.status);
+            break;
+          case "chat": {
+            const currentKey = roomIdRef.current || DEFAULT_ROOM_ID;
+            const { text, isEncryptedError } = decryptMessage(
+              parsed.message,
+              currentKey,
+            );
+            const newMessage: ChatMessage = {
+              id: createMessageId(),
+              label: parsed.label,
+              message: text,
+              timestamp: Date.now(),
+              isEncrypted: isEncryptedError,
+            };
+            setMessages((prev) => [...prev, newMessage]);
+            if (parsed.label !== userLabelRef.current) {
+              onIncomingMessageRef.current?.(newMessage);
+            }
+            break;
+          }
+          case "server":
+            if (parsed.message === "Session ended by user.") {
+              rejectedByServerRef.current = true;
+              setRejection("Session ended.");
+              setConnectionStatus("rejected");
+              ws.close();
+            } else if (parsed.message === "Room is full.") {
+              rejectedByServerRef.current = true;
+              setRejection("Room is full.");
+              setConnectionStatus("rejected");
+              ws.close();
+            }
+            break;
+        }
+      };
+
+      ws.onerror = () => {
+        if (isCancelled) return;
+        console.warn("WebSocket connection error");
+      };
+
+      ws.onclose = () => {
+        clearTypingTimer();
+        setSocket(null);
+
+        if (isCancelled || rejectedByServerRef.current) return;
+
+        if (reconnectAttemptsRef.current < RECONNECT_MAX_ATTEMPTS) {
+          const nextAttempt = reconnectAttemptsRef.current + 1;
+          reconnectAttemptsRef.current = nextAttempt;
+          setReconnectAttempt(nextAttempt);
+          setConnectionStatus("reconnecting");
+
+          const delay = RECONNECT_BASE_DELAY_MS * 2 ** (nextAttempt - 1);
+          reconnectTimerRef.current = setTimeout(() => {
+            if (!isCancelled) connect();
+          }, delay);
+        } else {
+          setConnectionStatus("error");
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      isCancelled = true;
+      clearTimers();
+      activeWs?.close();
+    };
+  }, [roomId, connectTrigger]);
 
   const sendMessage = useCallback(
     (text: string) => {
-      if (text.trim() && socket) {
-        const encrypted = AES.encrypt(text, secretKeyRef.current).toString();
-        socket.send(encrypted);
+      if (!text.trim() || !socket || socket.readyState !== WebSocket.OPEN) {
+        return;
       }
+
+      const currentKey = roomIdRef.current || DEFAULT_ROOM_ID;
+      const encrypted = encryptMessage(text, currentKey);
+      socket.send(encrypted);
+      setOtherIsTyping(false);
     },
     [socket],
   );
 
-  const sendTyping = useCallback(
-    (status: boolean) => {
-      if (socket) socket.send(JSON.stringify({ type: "typing", status }));
-    },
-    [socket],
-  );
+  const notifyTyping = useCallback(() => {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
 
-  const disconnectAll = () =>
-    socket?.send(JSON.stringify({ type: "disconnect_all" }));
-  const clearChat = () => setMessages([]);
+    if (!isTypingRef.current) {
+      isTypingRef.current = true;
+      socket.send(JSON.stringify({ type: "typing", status: true }));
+    }
+
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+    }
+
+    typingTimeoutRef.current = setTimeout(() => {
+      isTypingRef.current = false;
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "typing", status: false }));
+      }
+    }, TYPING_DEBOUNCE_MS);
+  }, [socket]);
+
+  const clearMessages = useCallback(() => {
+    setMessages([]);
+  }, []);
+
+  const retryConnection = useCallback(() => {
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    reconnectAttemptsRef.current = 0;
+    rejectedByServerRef.current = false;
+    setReconnectAttempt(0);
+    setRejection(null);
+    setConnectTrigger((prev) => prev + 1);
+  }, []);
 
   return {
     socket,
@@ -109,9 +300,13 @@ export const useChat = (secretKey: string, roomId: string | null) => {
     userLabel,
     rejection,
     otherIsTyping,
+    onlineCount,
+    connectionStatus,
+    reconnectAttempt,
+    hasConnected,
     sendMessage,
-    sendTyping,
-    disconnectAll,
-    clearChat,
+    notifyTyping,
+    clearMessages,
+    retryConnection,
   };
 };

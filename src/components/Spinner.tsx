@@ -1,9 +1,30 @@
-export const Spinner = () => {
+import { useEffect, useState } from "react";
+import { COLD_START_HINT_MS } from "../constants/config";
+
+interface SpinnerProps {
+  onCancel?: () => void;
+  hintDelayMs?: number;
+}
+
+export const Spinner = ({
+  onCancel,
+  hintDelayMs = COLD_START_HINT_MS,
+}: SpinnerProps) => {
+  const [showColdStartHint, setShowColdStartHint] = useState(false);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setShowColdStartHint(true);
+    }, hintDelayMs);
+
+    return () => clearTimeout(timer);
+  }, [hintDelayMs]);
+
   return (
-    <div role="status" className="flex-col items-center justify-center">
+    <div role="status" className="flex flex-col items-center justify-center gap-3">
       <svg
         aria-hidden="true"
-        className="w-10 h-10 ml-5 mb-3 text-gray-800 animate-spin fill-emerald-500"
+        className="w-10 h-10 text-gray-800 animate-spin fill-emerald-500"
         viewBox="0 0 100 101"
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
@@ -18,6 +39,19 @@ export const Spinner = () => {
         />
       </svg>
       <span className="text-xl font-mono animate-pulse">Loading...</span>
+      {showColdStartHint && (
+        <p className="text-sm text-gray-400 text-center max-w-xs">
+          Server may be waking up, please wait...
+        </p>
+      )}
+      {onCancel && (
+        <button
+          onClick={onCancel}
+          className="mt-2 px-5 py-2 text-sm bg-gray-800 hover:bg-gray-700 text-gray-200 rounded-lg transition-colors cursor-pointer"
+        >
+          Back to Lobby
+        </button>
+      )}
     </div>
   );
 };
